@@ -1,0 +1,63 @@
+import type { APIRoute } from "astro";
+import { parseMarkdown, slugify } from "../../../lib/markdown";
+import { ensureStorageBuckets } from "../../../lib/storage";
+import { createServiceClient } from "../../../lib/supabase";
+
+export const POST: APIRoute = async ({ request, cookies, locals, redirect }) => {
+  const user = locals.user;
+  if (!user) return redirect("/auth/login", 303);
+
+  const form = await request.formData();
+  const file = form.get("markdown");
+  const manualSlug = String(form.get("slug") || "").trim();
+
+  if (!(file instanceof File) || file.size === 0) {
+    return new Response("请选择要上传的 Markdown 文件。", { status: 400 });
+  }
+
+  if (!file.name.toLowerCase().endsWith(".md")) {
+    return new Response("博客上传只接受 .md 文件。", { status: 400 });
+  }
+
+  const content = await file.text();
+  const parsed = parseMarkdown(content, file.name.replace(/\.md$/i, ""));
+  const slug = slugify(manualSlug || parsed.title);
+  const supabase = createServiceClient();
+  const storagePath = `${user.id}/${slug}-${Date.now()}-${crypto.randomUUID()}.md`;
+
+  try {
+    await ensureStorageBuckets();
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Storage 初始化失败";
+    return redirect(`/admin?error=${encodeURIComponent(message)}`, 303);
+  }
+
+  const { error: uploadError } = await supabase.storage.from("blog-markdown").upload(storagePath, file, {
+    contentType: "text/markdown; charset=utf-8",
+    upsert: false,
+  });
+
+  if (uploadError) {
+    return redirect(`/admin?error=${encodeURIComponent(uploadError.message)}`, 303);
+  }
+
+  const { error: upsertError } = await supabase.from("blog_posts").upsert(
+    {
+      slug,
+      title: parsed.title,
+      excerpt: parsed.excerpt.slice(0, 320),
+      content_markdown: content,
+      storage_path: storagePath,
+      author_id: user.id,
+      tags: parsed.tags,
+      published_at: new Date().toISOString(),
+    },
+    { onConflict: "slug" },
+  );
+
+  if (upsertError) {
+    return redirect(`/admin?error=${encodeURIComponent(upsertError.message)}`, 303);
+  }
+
+  return redirect(`/blog/${slug}`, 303);
+};

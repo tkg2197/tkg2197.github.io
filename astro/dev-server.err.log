@@ -1,0 +1,1 @@
+$ astro dev "--host" "localhost" "--port" "4322"
